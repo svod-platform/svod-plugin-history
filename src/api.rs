@@ -130,12 +130,14 @@ async fn resolve(
         .get(&id)
         .cloned()
         .ok_or(AppError::NotFound)?;
-    conn.authorize_history_dependencies(state, user).await?;
     let idx = conn
         .queries
         .iter()
         .position(|q| q.publish && q.name == name && q.variant == variant)
         .ok_or(AppError::NotFound)?;
+    conn.authorize_query(state, user, &conn.queries[idx])
+        .await?;
+    conn.authorize_history_dependencies(state, user).await?;
     conn.queries[idx].validate_args(args)?;
     Ok((conn, idx))
 }

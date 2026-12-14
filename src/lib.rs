@@ -14,7 +14,7 @@ use svod_kernel::{
     jobs::JobQueue,
     migrations::Migration,
     platform::{Platform, Port},
-    plugin::{Plugin, PluginDep, PluginManifest},
+    plugin::{Permission, Plugin, PluginDep, PluginManifest},
     storage::Storage,
 };
 use svod_plugin_host::{Connection, Query, QueryHistory, Registry};
@@ -61,6 +61,12 @@ impl Plugin for HistoryPlugin {
             features: &["history"],
             default_enabled: true,
         }
+    }
+
+    fn permissions(&self) -> &'static [Permission] {
+        const ACTIONS: &[Permission] =
+            &[Permission::new("history.read", "Читать историю запросов")];
+        ACTIONS
     }
 
     fn migrations(&self) -> &'static [Migration] {
