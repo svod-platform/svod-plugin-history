@@ -17,7 +17,7 @@ use svod_kernel::{
     plugin::{Permission, Plugin, PluginDep, PluginManifest},
     storage::Storage,
 };
-use svod_plugin_host::{Connection, Query, QueryHistory, Registry};
+use svod_plugin_host::{Connection, Query, QueryHistory, Registry, Snapshot};
 use utoipa::OpenApi;
 
 pub struct HistoryPlugin {
@@ -35,6 +35,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(
         "002_blob_payloads",
         include_str!("../migrations/blob_payloads.sql"),
+    ),
+    Migration::new(
+        "003_access_scopes",
+        include_str!("../migrations/access_scopes.sql"),
     ),
 ];
 
@@ -151,11 +155,12 @@ impl Plugin for HistoryPlugin {
 impl QueryHistory for store::HistoryStore {
     async fn observe(
         &self,
+        snapshot: &Snapshot,
         conn: &Connection,
         query: &Query,
         args: &Value,
         rows: &[Value],
     ) -> ApiResult<()> {
-        self.observe_query(conn, query, args, rows).await
+        self.observe_query(snapshot, conn, query, args, rows).await
     }
 }

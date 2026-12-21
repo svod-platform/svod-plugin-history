@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
 
 use diesel::{
     QueryResult, QueryableByName, sql_query,
@@ -13,7 +16,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     storage::{PgPool, internal},
 };
-use svod_plugin_host::{Connection, Query, Registry};
+use svod_plugin_host::{Connection, Query, Registry, Snapshot};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -62,21 +65,41 @@ pub(super) struct Stream {
     pub interval_seconds: Option<i32>,
 }
 
+pub(super) fn access_scope<'a>(
+    conn: &'a Connection,
+    query: &'a Query,
+    dependencies: Vec<(&'a Connection, &'a Query)>,
+) -> ApiResult<Value> {
+    let mut scopes = BTreeMap::<_, (_, BTreeSet<_>)>::new();
+    for (connection, operation) in std::iter::once((conn, query)).chain(dependencies) {
+        scopes
+            .entry(connection.id.as_str())
+            .or_insert_with(|| (connection.instance, BTreeSet::new()))
+            .1
+            .extend(operation.required_permissions.iter().map(String::as_str));
+    }
+    serde_json::to_value(scopes).map_err(internal)
+}
+
 pub(super) async fn configure(
     pool: &PgPool,
-    conn: &Connection,
+    instance: Uuid,
     query: &Query,
+    scope: &Value,
     policy: Policy,
 ) -> ApiResult<()> {
     let mode = policy.mode.name();
-    let count = sql_query("INSERT INTO query_history_streams(instance,operation,variant,contract,args,mode,interval_seconds,next_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,now()+make_interval(secs => $7::integer))
-        ON CONFLICT (instance,operation,variant,contract,(md5(args::text))) DO UPDATE SET
+    let count = sql_query("INSERT INTO query_history_streams(instance,operation,variant,contract,args,mode,interval_seconds,next_at,access_scope)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,now()+make_interval(secs => $7::integer),$8)
+        ON CONFLICT (instance,operation,variant,contract,(md5(args::text)),(md5(access_scope::text)))
+        WHERE access_scope IS NOT NULL DO UPDATE SET
         mode=excluded.mode, interval_seconds=excluded.interval_seconds, next_at=excluded.next_at,
-        revision=gen_random_uuid() WHERE query_history_streams.args=excluded.args")
-        .bind::<SqlUuid,_>(conn.instance).bind::<Text,_>(&query.name).bind::<Text,_>(&query.variant)
+        revision=gen_random_uuid() WHERE query_history_streams.args=excluded.args
+            AND query_history_streams.access_scope=excluded.access_scope")
+        .bind::<SqlUuid,_>(instance).bind::<Text,_>(&query.name).bind::<Text,_>(&query.variant)
         .bind::<BigInt,_>(i64::from(query.version)).bind::<Jsonb,_>(policy.args)
         .bind::<Text,_>(mode).bind::<Nullable<Integer>,_>(policy.interval_seconds)
+        .bind::<Jsonb,_>(scope)
         .execute(&mut pool.get().await.map_err(internal)?).await.map_err(internal)?;
     if count == 0 {
         return Err(AppError::Conflict("Конфликт ключей истории".into()));
@@ -86,27 +109,40 @@ pub(super) async fn configure(
 
 pub(super) async fn stream(
     pool: &PgPool,
-    conn: &Connection,
+    instance: Uuid,
     query: &Query,
+    scope: &Value,
     args: &Value,
 ) -> ApiResult<Option<Stream>> {
-    let mut found = sql_query("SELECT id, revision, mode, interval_seconds FROM query_history_streams
-        WHERE instance=$1 AND operation=$2 AND variant=$3 AND contract=$4 AND md5(args::text)=md5($5::jsonb::text) AND args=$5")
-        .bind::<SqlUuid,_>(conn.instance).bind::<Text,_>(&query.name).bind::<Text,_>(&query.variant)
-        .bind::<BigInt,_>(i64::from(query.version)).bind::<Jsonb,_>(args)
-        .load::<Stream>(&mut pool.get().await.map_err(internal)?).await.map_err(internal)?;
+    let mut found = sql_query(
+        "SELECT id, revision, mode, interval_seconds FROM query_history_streams
+        WHERE instance=$1 AND operation=$2 AND variant=$3 AND contract=$4
+        AND md5(args::text)=md5($5::jsonb::text) AND args=$5
+        AND md5(access_scope::text)=md5($6::jsonb::text) AND access_scope=$6",
+    )
+    .bind::<SqlUuid, _>(instance)
+    .bind::<Text, _>(&query.name)
+    .bind::<Text, _>(&query.variant)
+    .bind::<BigInt, _>(i64::from(query.version))
+    .bind::<Jsonb, _>(args)
+    .bind::<Jsonb, _>(scope)
+    .load::<Stream>(&mut pool.get().await.map_err(internal)?)
+    .await
+    .map_err(internal)?;
     Ok(found.pop())
 }
 
 impl HistoryStore {
     pub(super) async fn observe_query(
         &self,
+        snapshot: &Snapshot,
         conn: &Connection,
         query: &Query,
         args: &Value,
         rows: &[Value],
     ) -> ApiResult<()> {
-        if let Some(stream) = stream(&self.pool, conn, query, args).await?
+        let scope = access_scope(conn, query, conn.history_dependencies(snapshot)?)?;
+        if let Some(stream) = stream(&self.pool, conn.instance, query, &scope, args).await?
             && stream.mode == "update"
         {
             let key = StreamKey {
@@ -128,23 +164,23 @@ impl HistoryStore {
         scheduled: bool,
     ) -> ApiResult<Option<i64>> {
         let rows = serde_json::to_string(rows).map_err(internal)?;
-        let payload = if let Some(store) = self.blobs.get() {
-            if !self.is_writable(key, revision, &rows).await? {
-                return Ok(None);
-            }
-            let id = Uuid::new_v4();
-            let object = blobs::payload_key(key, id);
-            store
-                .put_bytes(&object, "application/json", None, rows.as_bytes().to_vec())
-                .await?;
-            Some((store, id, object))
-        } else {
-            None
-        };
-        let blob = payload.as_ref().map(|(_, id, _)| *id);
-        let saved = {
+        let (payload, saved) = {
             let mut db = self.pool.get().await.map_err(internal)?;
-            if scheduled {
+            let payload = if let Some(store) = self.blobs.get() {
+                if !Self::is_writable(&mut db, key, revision, &rows).await? {
+                    return Ok(None);
+                }
+                let id = Uuid::new_v4();
+                let object = blobs::payload_key(key, id);
+                store
+                    .put_bytes(&object, "application/json", None, rows.as_bytes().to_vec())
+                    .await?;
+                Some((store, id, object))
+            } else {
+                None
+            };
+            let blob = payload.as_ref().map(|(_, id, _)| *id);
+            let saved = if scheduled {
                 db.transaction(async |db| {
                     if Registry::lock_enabled_instances(db, &[key.instance])
                         .await?
@@ -158,8 +194,9 @@ impl HistoryStore {
             } else {
                 append_on(&mut db, key, revision, version, &rows, blob).await
             }
-        }
-        .map_err(internal)?;
+            .map_err(internal)?;
+            (payload, saved)
+        };
         // При ошибке PostgreSQL результат записи может быть неизвестен. Удаляем
         // объект только если PostgreSQL подтвердил, что запись не состоялась.
         if saved.is_none()
@@ -171,7 +208,12 @@ impl HistoryStore {
         Ok(saved)
     }
 
-    async fn is_writable(&self, key: StreamKey, revision: Uuid, rows: &str) -> ApiResult<bool> {
+    async fn is_writable(
+        db: &mut AsyncPgConnection,
+        key: StreamKey,
+        revision: Uuid,
+        rows: &str,
+    ) -> ApiResult<bool> {
         #[derive(QueryableByName)]
         struct Writable {
             #[diesel(sql_type = Bool)]
@@ -185,7 +227,7 @@ impl HistoryStore {
         ) AS writable")
             .bind::<SqlUuid,_>(key.stream).bind::<SqlUuid,_>(key.instance)
             .bind::<SqlUuid,_>(revision).bind::<Text,_>(rows)
-            .get_result::<Writable>(&mut self.pool.get().await.map_err(internal)?)
+            .get_result::<Writable>(db)
             .await.map_err(internal)?;
         Ok(result.writable)
     }
@@ -343,6 +385,8 @@ struct Due {
     #[diesel(sql_type=BigInt)]
     contract: i64,
     #[diesel(sql_type=Jsonb)]
+    access_scope: Value,
+    #[diesel(sql_type=Jsonb)]
     args: Value,
 }
 
@@ -375,7 +419,7 @@ pub(super) async fn has_due(state: &AppState) -> ApiResult<bool> {
     }
     let check = sql_query(
         "SELECT EXISTS (SELECT 1 FROM query_history_streams
-            WHERE instance=ANY($1) AND mode='interval' AND next_at<=now()) AS due",
+            WHERE instance=ANY($1) AND mode='interval' AND access_scope IS NOT NULL AND next_at<=now()) AS due",
     )
     .bind::<Array<SqlUuid>, _>(&enabled)
     .get_result::<Check>(&mut db)
@@ -389,10 +433,10 @@ async fn take_due(db: &mut AsyncPgConnection, enabled: &[Uuid]) -> QueryResult<V
         return Ok(Vec::new());
     }
     sql_query("WITH due AS (SELECT id FROM query_history_streams
-            WHERE instance=ANY($1) AND mode='interval' AND next_at<=now()
+            WHERE instance=ANY($1) AND mode='interval' AND access_scope IS NOT NULL AND next_at<=now()
             ORDER BY next_at LIMIT 8 FOR UPDATE SKIP LOCKED)
         UPDATE query_history_streams s SET next_at=now()+make_interval(secs => s.interval_seconds)
-        FROM due WHERE s.id=due.id RETURNING s.id,s.revision,s.instance,s.operation,s.variant,s.contract,s.args")
+        FROM due WHERE s.id=due.id RETURNING s.id,s.revision,s.instance,s.operation,s.variant,s.contract,s.access_scope,s.args")
         .bind::<Array<SqlUuid>, _>(enabled)
         .load::<Due>(db)
         .await
@@ -430,6 +474,8 @@ pub(super) async fn poll_due(state: &AppState) -> ApiResult<()> {
         };
         let history = history.clone();
         let state = state.clone();
+        let current = current.clone();
+        let registry = registry.clone();
         pending.spawn(async move {
             let Some(query) = conn.queries.iter().find(|q| {
                 q.publish
@@ -440,7 +486,14 @@ pub(super) async fn poll_due(state: &AppState) -> ApiResult<()> {
                 return;
             };
             let result = async {
+                let scope = access_scope(&conn, query, conn.history_dependencies(&current)?)?;
+                if scope != task.access_scope {
+                    return Ok(None);
+                }
                 let rows = conn.sample(&state, None, query, &task.args).await?;
+                if !Arc::ptr_eq(&current, &registry.snapshot()) {
+                    return Ok(None);
+                }
                 let key = StreamKey {
                     instance: task.instance,
                     stream: task.id,
@@ -553,12 +606,15 @@ mod tests {
             &include_str!("../migrations/initial.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"),
         )
         .await?;
+        db.batch_execute(include_str!("../migrations/access_scopes.sql"))
+            .await?;
         let active = Uuid::new_v4();
         let stale = Uuid::new_v4();
-        sql_query("INSERT INTO query_history_streams(instance,operation,variant,contract,args,mode,interval_seconds,next_at)
-            SELECT $1::uuid,'stats',i::text,1,'{}'::jsonb,'interval',3600,now()-make_interval(secs => i)
+        sql_query("INSERT INTO query_history_streams(instance,operation,variant,contract,args,mode,interval_seconds,next_at,access_scope)
+            SELECT $1::uuid,'stats',i::text,1,'{}'::jsonb,'interval',3600,now()-make_interval(secs => i),'{}'::jsonb
             FROM generate_series(1,9) AS i
-            UNION ALL SELECT $2::uuid,'stats','old',1,'{}'::jsonb,'interval',3600,now()-interval '1 day'")
+            UNION ALL SELECT $2::uuid,'stats','old',1,'{}'::jsonb,'interval',3600,now()-interval '1 day','{}'::jsonb
+            UNION ALL SELECT $1::uuid,'stats','legacy',1,'{}'::jsonb,'interval',3600,now()-interval '1 day',NULL")
             .bind::<SqlUuid, _>(active)
             .bind::<SqlUuid, _>(stale)
             .execute(&mut db)
@@ -578,6 +634,95 @@ mod tests {
         let stale_due = take_due(&mut db, &[stale]).await?;
         assert_eq!(stale_due.len(), 1);
         assert_eq!(stale_due[0].variant, "old");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ASOC_TEST_DATABASE_URL (session-local temporary tables)"]
+    async fn history_is_scoped_to_the_effective_access_contract() -> anyhow::Result<()> {
+        use crate::api::Mode;
+
+        let history = temporary_history().await?;
+        migrate_payloads(&history).await?;
+        let (legacy_key, legacy) = update_stream(&history, "day").await?;
+        let legacy_id = history
+            .append(legacy_key, legacy.revision, "1.0.0", &[], false)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        history
+            .pool
+            .get()
+            .await?
+            .batch_execute(include_str!("../migrations/access_scopes.sql"))
+            .await?;
+        let instance = legacy_key.instance;
+        let query = serde_json::from_value(json!({
+            "name": "stats", "variant": "day", "version": 1, "fields": {}
+        }))?;
+        let args = json!({});
+        let dependency = Uuid::new_v4();
+        let original = json!({"source": [instance, []], "dependency": [dependency, ["data.read"]]});
+        let changed = json!({"source": [instance, []]});
+        assert_eq!(history.sample(legacy_key, legacy_id).await?.id, legacy_id);
+        assert!(
+            stream(&history.pool, instance, &query, &original, &args)
+                .await?
+                .is_none()
+        );
+        let policy = || Policy {
+            args: args.clone(),
+            mode: Mode::Snapshot,
+            interval_seconds: None,
+        };
+        configure(&history.pool, instance, &query, &original, policy()).await?;
+        let old = stream(&history.pool, instance, &query, &original, &args)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let key = StreamKey {
+            instance,
+            stream: old.id,
+        };
+        let id = history
+            .append(key, old.revision, "1.0.0", &[], false)
+            .await?
+            .ok_or(AppError::NotFound)?;
+
+        assert!(
+            stream(&history.pool, instance, &query, &changed, &args)
+                .await?
+                .is_none()
+        );
+        configure(&history.pool, instance, &query, &changed, policy()).await?;
+        let new = stream(&history.pool, instance, &query, &changed, &args)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let new_key = StreamKey {
+            instance,
+            stream: new.id,
+        };
+        assert!(
+            history
+                .samples(new_key, &all_samples(), 10)
+                .await?
+                .0
+                .is_empty()
+        );
+        assert!(matches!(
+            history.sample(new_key, id).await,
+            Err(AppError::NotFound)
+        ));
+
+        let same_access =
+            json!({"dependency": [dependency, ["data.read"]], "source": [instance, []]});
+        let same = stream(&history.pool, instance, &query, &same_access, &args)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let restarted = HistoryStore::new(history.pool.clone());
+        let key = StreamKey {
+            instance,
+            stream: same.id,
+        };
+        assert_eq!(restarted.sample(key, id).await?.id, id);
         Ok(())
     }
 
