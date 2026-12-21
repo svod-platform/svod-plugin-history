@@ -17,7 +17,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     session::CurrentUser,
 };
-use svod_plugin_host::{Connection, Registry};
+use svod_plugin_host::{Connection, Registry, Snapshot};
 use svod_plugin_rbac::authorize;
 use utoipa::{OpenApi, ToSchema};
 
@@ -114,7 +114,7 @@ async fn resolve(
     (id, name, variant): Target,
     args: &Value,
     manage: bool,
-) -> ApiResult<(Arc<Connection>, usize)> {
+) -> ApiResult<(Arc<Snapshot>, Arc<Connection>, usize, Value)> {
     authorize(state, user, "queries.execute", &id).await?;
     if manage {
         if !user.can(caps::ADMIN) {
@@ -123,21 +123,31 @@ async fn resolve(
     } else {
         authorize(state, user, "history.read", &id).await?;
     }
-    let conn = state
-        .require::<Registry>()
-        .snapshot()
+    let registry = state.require::<Registry>();
+    let snapshot = registry.snapshot();
+    let conn = snapshot
         .connections
         .get(&id)
         .cloned()
         .ok_or(AppError::NotFound)?;
-    conn.authorize_history_dependencies(state, user).await?;
     let idx = conn
         .queries
         .iter()
         .position(|q| q.publish && q.name == name && q.variant == variant)
         .ok_or(AppError::NotFound)?;
-    conn.queries[idx].validate_args(args)?;
-    Ok((conn, idx))
+    let query = conn
+        .authorize_query(state, user, &conn.queries[idx])
+        .await?;
+    let dependencies = conn.history_dependencies(&snapshot)?;
+    for (dependency, target) in &dependencies {
+        dependency.authorize_query(state, user, target).await?;
+    }
+    query.validate_args(args)?;
+    if !Arc::ptr_eq(&snapshot, &registry.snapshot()) {
+        return Err(AppError::Conflict("Подключения изменились".into()));
+    }
+    let scope = store::access_scope(&conn, query, dependencies)?;
+    Ok((snapshot, conn, idx, scope))
 }
 
 #[utoipa::path(put,path="/api/v1/history/{id}/{name}/{variant}",tag="History",
@@ -149,7 +159,7 @@ async fn configure(
     Path(target): Path<Target>,
     Json(policy): Json<Policy>,
 ) -> ApiResult<StatusCode> {
-    let (conn, index) = resolve(&state, &user, target, &policy.args, true).await?;
+    let (_, conn, index, scope) = resolve(&state, &user, target, &policy.args, true).await?;
     match (&policy.mode, policy.interval_seconds) {
         (Mode::Interval, Some(1..=31_536_000))
         | (Mode::Off | Mode::Snapshot | Mode::Update, None) => (),
@@ -160,7 +170,14 @@ async fn configure(
         }
     }
     let history = state.require::<HistoryStore>();
-    store::configure(&history.pool, &conn, &conn.queries[index], policy).await?;
+    store::configure(
+        &history.pool,
+        conn.instance,
+        &conn.queries[index],
+        &scope,
+        policy,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -173,16 +190,19 @@ async fn snapshot(
     Path(target): Path<Target>,
     Json(args): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<i64>)> {
-    let (conn, index) = resolve(&state, &user, target, &args, true).await?;
+    let (snapshot, conn, index, scope) = resolve(&state, &user, target, &args, true).await?;
     let query = &conn.queries[index];
     let history = state.require::<HistoryStore>();
-    let stream = store::stream(&history.pool, &conn, query, &args)
+    let stream = store::stream(&history.pool, conn.instance, query, &scope, &args)
         .await?
         .filter(|s| s.mode == "snapshot")
         .ok_or_else(|| {
             AppError::Conflict("Для этих аргументов не включён режим snapshot".into())
         })?;
     let rows = conn.sample(&state, Some(&user), query, &args).await?;
+    if !Arc::ptr_eq(&snapshot, &state.require::<Registry>().snapshot()) {
+        return Err(AppError::Conflict("Подключения изменились".into()));
+    }
     let key = StreamKey {
         instance: conn.instance,
         stream: stream.id,
@@ -203,7 +223,7 @@ async fn read(
     Path(target): Path<Target>,
     Json(range): Json<Range>,
 ) -> ApiResult<impl IntoResponse> {
-    let (conn, index) = resolve(&state, &user, target, &range.args, false).await?;
+    let (_, conn, index, scope) = resolve(&state, &user, target, &range.args, false).await?;
     let limit = range.limit.unwrap_or(10);
     if !(1..=20).contains(&limit)
         || range.before.is_some_and(|id| id <= 0)
@@ -218,9 +238,15 @@ async fn read(
         ));
     }
     let history = state.require::<HistoryStore>();
-    let stream = store::stream(&history.pool, &conn, &conn.queries[index], &range.args)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let stream = store::stream(
+        &history.pool,
+        conn.instance,
+        &conn.queries[index],
+        &scope,
+        &range.args,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
     let key = StreamKey {
         instance: conn.instance,
         stream: stream.id,
@@ -250,16 +276,22 @@ async fn archive(
     if !user.can(caps::ADMIN) {
         return Err(AppError::Forbidden);
     }
-    let (conn, index) = resolve(&state, &user, target, &request.args, false).await?;
+    let (_, conn, index, scope) = resolve(&state, &user, target, &request.args, false).await?;
     if request.sample_id <= 0 {
         return Err(AppError::BadRequest(
             "sample_id должен быть положительным".into(),
         ));
     }
     let history = state.require::<HistoryStore>();
-    let stream = store::stream(&history.pool, &conn, &conn.queries[index], &request.args)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let stream = store::stream(
+        &history.pool,
+        conn.instance,
+        &conn.queries[index],
+        &scope,
+        &request.args,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
     let key = StreamKey {
         instance: conn.instance,
         stream: stream.id,
