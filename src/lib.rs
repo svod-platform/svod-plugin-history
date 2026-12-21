@@ -1,5 +1,8 @@
 mod api;
+mod blobs;
 mod store;
+
+pub use blobs::{HistoryArchivePlugin, HistoryBlobStoragePlugin};
 
 use std::{sync::Arc, time::Duration};
 
@@ -12,18 +15,28 @@ use svod_kernel::{
     migrations::Migration,
     platform::{Platform, Port},
     plugin::{Plugin, PluginDep, PluginManifest},
-    storage::{PgPool, Storage},
+    storage::Storage,
 };
 use svod_plugin_host::{Connection, Query, QueryHistory, Registry};
 use utoipa::OpenApi;
 
-pub struct HistoryPlugin;
-struct History(PgPool);
+pub struct HistoryPlugin {
+    _private: (),
+}
 
-const MIGRATIONS: &[Migration] = &[Migration::new(
-    "001_streams",
-    include_str!("../migrations/initial.sql"),
-)];
+impl HistoryPlugin {
+    pub const fn core() -> Self {
+        Self { _private: () }
+    }
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::new("001_streams", include_str!("../migrations/initial.sql")),
+    Migration::new(
+        "002_blob_payloads",
+        include_str!("../migrations/blob_payloads.sql"),
+    ),
+];
 
 #[async_trait::async_trait]
 impl Plugin for HistoryPlugin {
@@ -44,7 +57,7 @@ impl Plugin for HistoryPlugin {
                 },
             ],
             requires: &[Registry::NAME, Storage::NAME, <dyn JobQueue>::NAME],
-            provides: &[<dyn QueryHistory>::NAME],
+            provides: &[<dyn QueryHistory>::NAME, store::HistoryStore::NAME],
             features: &["history"],
             default_enabled: true,
         }
@@ -59,8 +72,10 @@ impl Plugin for HistoryPlugin {
             .require::<Storage>()
             .pool()
             .cloned()
-            .context("History requires PostgreSQL")?;
-        platform.provide::<dyn QueryHistory>(Arc::new(History(pool)));
+            .context("Для истории нужен PostgreSQL")?;
+        let store = Arc::new(store::HistoryStore::new(pool));
+        platform.provide::<store::HistoryStore>(store.clone());
+        platform.provide::<dyn QueryHistory>(store);
         Ok(())
     }
 
@@ -127,7 +142,7 @@ impl Plugin for HistoryPlugin {
 }
 
 #[async_trait::async_trait]
-impl QueryHistory for History {
+impl QueryHistory for store::HistoryStore {
     async fn observe(
         &self,
         conn: &Connection,
@@ -135,6 +150,6 @@ impl QueryHistory for History {
         args: &Value,
         rows: &[Value],
     ) -> ApiResult<()> {
-        store::observe(&self.0, conn, query, args, rows).await
+        self.observe_query(conn, query, args, rows).await
     }
 }

@@ -12,6 +12,7 @@ use serde_json::Value;
 use svod_kernel::{
     AppState,
     authz::caps,
+    blobs::BlobStore,
     domain::access::AuthUser,
     error::{ApiResult, AppError},
     session::CurrentUser,
@@ -20,7 +21,10 @@ use svod_plugin_host::{Connection, Registry};
 use svod_plugin_rbac::authorize;
 use utoipa::{OpenApi, ToSchema};
 
-use crate::store::{self, Sample};
+use crate::{
+    blobs,
+    store::{self, HistoryStore, Sample, StreamKey},
+};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -35,6 +39,26 @@ pub(super) fn routes() -> Router<AppState> {
     components(schemas(Mode, Policy, Range, Page, Sample))
 )]
 pub(super) struct Doc;
+
+pub(super) fn archive_routes() -> Router<AppState> {
+    Router::new().route("/history/{id}/{name}/{variant}/archive", post(archive))
+}
+
+#[derive(OpenApi)]
+#[openapi(paths(archive), components(schemas(ArchiveRequest, ArchiveReceipt)))]
+pub(super) struct ArchiveDoc;
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ArchiveRequest {
+    args: Value,
+    sample_id: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ArchiveReceipt {
+    key: String,
+}
 
 #[derive(Deserialize, ToSchema, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -106,6 +130,7 @@ async fn resolve(
         .get(&id)
         .cloned()
         .ok_or(AppError::NotFound)?;
+    conn.authorize_history_dependencies(state, user).await?;
     let idx = conn
         .queries
         .iter()
@@ -134,7 +159,8 @@ async fn configure(
             ));
         }
     }
-    store::configure(&store::pool(&state)?, &conn, &conn.queries[index], policy).await?;
+    let history = state.require::<HistoryStore>();
+    store::configure(&history.pool, &conn, &conn.queries[index], policy).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -149,15 +175,20 @@ async fn snapshot(
 ) -> ApiResult<(StatusCode, Json<i64>)> {
     let (conn, index) = resolve(&state, &user, target, &args, true).await?;
     let query = &conn.queries[index];
-    let pool = store::pool(&state)?;
-    let stream = store::stream(&pool, &conn, query, &args)
+    let history = state.require::<HistoryStore>();
+    let stream = store::stream(&history.pool, &conn, query, &args)
         .await?
         .filter(|s| s.mode == "snapshot")
         .ok_or_else(|| {
             AppError::Conflict("Для этих аргументов не включён режим snapshot".into())
         })?;
-    let rows = conn.sample(query, &args).await?;
-    let saved = store::append(&pool, stream.id, stream.revision, &conn.version, &rows)
+    let rows = conn.sample(&state, Some(&user), query, &args).await?;
+    let key = StreamKey {
+        instance: conn.instance,
+        stream: stream.id,
+    };
+    let saved = history
+        .append(key, stream.revision, &conn.version, &rows, false)
         .await?
         .ok_or_else(|| AppError::Conflict("Режим истории изменился".into()))?;
     Ok((StatusCode::CREATED, Json(saved)))
@@ -165,7 +196,7 @@ async fn snapshot(
 
 #[utoipa::path(post,path="/api/v1/history/{id}/{name}/{variant}/read",tag="History",
     params(("id"=String,Path),("name"=String,Path),("variant"=String,Path)), request_body=Range,
-    responses((status=200,description="Снимки от новых к старым в [from_ms, until_ms)",body=Page),(status=400),(status=401),(status=403),(status=404)))]
+    responses((status=200,description="Снимки от новых к старым в [from_ms, until_ms)",body=Page),(status=400),(status=401),(status=403),(status=404),(status=502),(status=503)))]
 async fn read(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -186,17 +217,15 @@ async fn read(
             "Проверьте границы времени, before и лимит 1..20".into(),
         ));
     }
-    let pool = store::pool(&state)?;
-    let stream = store::stream(&pool, &conn, &conn.queries[index], &range.args)
+    let history = state.require::<HistoryStore>();
+    let stream = store::stream(&history.pool, &conn, &conn.queries[index], &range.args)
         .await?
         .ok_or(AppError::NotFound)?;
-    let mut samples = store::samples(&pool, stream.id, &range, limit + 1).await?;
-    let next_before = if samples.len() > limit as usize {
-        samples.pop();
-        samples.last().map(|sample| sample.id)
-    } else {
-        None
+    let key = StreamKey {
+        instance: conn.instance,
+        stream: stream.id,
     };
+    let (samples, next_before) = history.samples(key, &range, limit).await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Page {
@@ -206,4 +235,63 @@ async fn read(
             next_before,
         }),
     ))
+}
+
+#[utoipa::path(post,path="/api/v1/history/{id}/{name}/{variant}/archive",tag="History",
+    params(("id"=String,Path),("name"=String,Path),("variant"=String,Path)), request_body=ArchiveRequest,
+    responses((status=200,description="Ключ архивной копии в BlobStore",body=ArchiveReceipt),(status=400),(status=401),
+        (status=403),(status=404),(status=409),(status=502),(status=503)))]
+async fn archive(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(target): Path<Target>,
+    Json(request): Json<ArchiveRequest>,
+) -> ApiResult<impl IntoResponse> {
+    if !user.can(caps::ADMIN) {
+        return Err(AppError::Forbidden);
+    }
+    let (conn, index) = resolve(&state, &user, target, &request.args, false).await?;
+    if request.sample_id <= 0 {
+        return Err(AppError::BadRequest(
+            "sample_id должен быть положительным".into(),
+        ));
+    }
+    let history = state.require::<HistoryStore>();
+    let stream = store::stream(&history.pool, &conn, &conn.queries[index], &request.args)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let key = StreamKey {
+        instance: conn.instance,
+        stream: stream.id,
+    };
+    let sample = history.sample(key, request.sample_id).await?;
+    let object = blobs::archive(state.require::<dyn BlobStore>().as_ref(), key, &sample).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ArchiveReceipt { key: object }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{HistoryArchivePlugin, HistoryBlobStoragePlugin, HistoryPlugin};
+    use svod_kernel::plugin::Plugin;
+
+    #[test]
+    fn only_archive_plugin_exposes_archive_operation() -> anyhow::Result<()> {
+        let base = "/api/v1/history/{id}/{name}/{variant}";
+        let archive = format!("{base}/archive");
+        let core = HistoryPlugin::core()
+            .openapi()
+            .ok_or_else(|| anyhow::anyhow!("Нет схемы истории"))?;
+        assert!(core.paths.paths.contains_key(&format!("{base}/read")));
+        assert!(!core.paths.paths.contains_key(&archive));
+        assert!(HistoryBlobStoragePlugin.openapi().is_none());
+        let optional = HistoryArchivePlugin
+            .openapi()
+            .ok_or_else(|| anyhow::anyhow!("Нет схемы архива"))?;
+        assert!(optional.paths.paths.contains_key(&archive));
+        assert!(!optional.paths.paths.contains_key(&format!("{base}/read")));
+        Ok(())
+    }
 }
