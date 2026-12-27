@@ -34,3 +34,9 @@ Integrating into the application from a sibling directory:
 ```toml
 svod-plugin-history = { version = "0.1", path = "../svod-plugin-history" }
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Applications built on SVOD may optionally include the attribution **Powered by SVOD**.
