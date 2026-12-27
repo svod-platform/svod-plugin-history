@@ -28,7 +28,7 @@ impl Plugin for HistoryBlobStoragePlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "history-blob-storage",
-            name: "Хранение снимков истории в BlobStore",
+            name: "Store history snapshots in BlobStore",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: DEPS,
@@ -42,10 +42,10 @@ impl Plugin for HistoryBlobStoragePlugin {
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
         let history = platform
             .get::<HistoryStore>()
-            .context("Сначала подключите HistoryPlugin")?;
+            .context("Connect HistoryPlugin first")?;
         let blobs = platform
             .get::<dyn BlobStore>()
-            .context("Сначала подключите поставщик BlobStore")?;
+            .context("Connect a BlobStore provider first")?;
         history.use_blob_storage(blobs)
     }
 
@@ -58,7 +58,7 @@ impl Plugin for HistoryArchivePlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "history-archive",
-            name: "Копирование снимков истории в архив",
+            name: "Copy history snapshots to archive",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: DEPS,
@@ -98,7 +98,7 @@ pub(super) async fn archive(
     if let Some(existing) = store.get_bytes(&object).await? {
         if existing != bytes {
             return Err(AppError::Conflict(
-                "Ключ архива уже занят другим содержимым".into(),
+                "Archive key is already used by different content".into(),
             ));
         }
     } else {

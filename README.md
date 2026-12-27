@@ -1,33 +1,35 @@
 # svod-plugin-history
 
-Ручные снимки, фиксация изменений и регулярный опрос в PostgreSQL.
+Manual snapshots, change tracking, and periodic polling in PostgreSQL.
 
-Добавьте `HistoryPlugin::core()` после `PluginHost::core(root)`. Администратор задаёт `PUT /history/{id}/{name}/{variant}` с `args` и `mode`: `snapshot`, `update`, `interval` с `interval_seconds` или `off`. `POST .../snapshot` принимает аргументы запроса. Для чтения через `POST .../read` нужны `queries.execute` и `history.read` на подключение. Укажите `args` и при необходимости `from_ms`, `until_ms`, `limit`, `before`. Отключение не стирает накопленную историю. Для опроса нужен порт `JobQueue`, например из `svod-plugin-jobs-pg`.
+Add `HistoryPlugin::core()` after `PluginHost::core(root)`. The administrator sends `PUT /history/{id}/{name}/{variant}` with `args` and `mode`: `snapshot`, `update`, `interval` with `interval_seconds`, or `off`. `POST .../snapshot` accepts request arguments. Reading via `POST .../read` requires `queries.execute` and `history.read` on the connection. Specify `args` and, if needed, `from_ms`, `until_ms`, `limit`, `before`. Disabling does not erase accumulated history. Polling requires a `JobQueue` port, for example from `svod-plugin-jobs-pg`.
 
-## Архив и хранение снимков в BlobStore
+History is shared only when callers have access to the query and all of its declared query dependencies, including bound services. Changing the effective access scope starts a separate stream; configure a policy for that scope before collecting new samples. Personal queries and queries that can discover caller-specific imported commands do not support shared history. Upgrading keeps old unscoped snapshots in storage, but the history APIs cannot serve them because their original access requirements are unknown.
 
-`HistoryPlugin::core()` сохраняет снимки в PostgreSQL. Для архива или хранения содержимого в `BlobStore` зарегистрируйте нужное расширение после ядра истории и поставщика `BlobStore` по умолчанию:
+## Archiving and storing snapshots in BlobStore
+
+`HistoryPlugin::core()` stores snapshots in PostgreSQL. To archive or store content in `BlobStore`, register the required extension after the history core and the default `BlobStore` provider:
 
 ```rust
 Box::new(svod_plugin_history::HistoryArchivePlugin),
 Box::new(svod_plugin_history::HistoryBlobStoragePlugin),
 ```
 
-`HistoryArchivePlugin` добавляет `POST /api/v1/history/{id}/{name}/{variant}/archive`. Передайте те же `args`, что при чтении, и `sample_id` из ответа `/read`, например `{"args":{},"sample_id":42}`. Нужны права администратора, `queries.execute` и `history.read` на подключение. Ответ `200` содержит `key` архивной копии в закрытом `BlobStore`. JSON объекта совпадает со снимком из `/read`. Повторный запрос возвращает тот же ключ; если под ним уже лежат другие данные, сервер отвечает `409`. Ошибка хранилища не удаляет снимок и не меняет его настройки. Без модуля нет ни маршрута, ни его описания в OpenAPI.
+`HistoryArchivePlugin` adds `POST /api/v1/history/{id}/{name}/{variant}/archive`. Pass the same `args` as when reading, and the `sample_id` from the `/read` response, for example `{"args":{},"sample_id":42}`. Requires administrator permissions, `queries.execute`, and `history.read` on the connection. The `200` response contains the archive copy's `key` in the private `BlobStore`. The object's JSON matches the snapshot from `/read`. Repeated requests return the same key; if different data already exists under it, the server responds with `409`. A storage error does not delete the snapshot or change its settings. Without the module, neither the route nor its OpenAPI description is available.
 
-`HistoryBlobStoragePlugin` хранит результаты новых снимков в BlobStore, а даты, режимы, версии, ссылки и контроль изменений оставляет в PostgreSQL. Старые снимки по-прежнему читаются из PostgreSQL без переноса. При ошибке загрузки новый снимок не фиксируется. Сохраняйте доступ к тому же хранилищу для чтения уже записанных в него снимков; отсутствующий или нечитаемый объект не выдаётся за пустой снимок. При обрыве запроса после загрузки в хранилище может остаться объект без записи в PostgreSQL. Такие объекты можно удалять после завершения всех записей и сверки с `query_history_samples.payload_blob`.
+`HistoryBlobStoragePlugin` stores results of new snapshots in BlobStore, while keeping dates, modes, versions, links, and change tracking in PostgreSQL. Enabling blob storage does not move existing snapshots. If an upload fails, the new snapshot is not committed. Keep access to the same storage to read snapshots already written there; a missing or unreadable object is not returned as an empty snapshot. If the request is interrupted after upload, an object may remain in storage without a PostgreSQL record. Such objects can be deleted after all writes are complete and you have reconciled against `query_history_samples.payload_blob`.
 
-Оба модуля используют закрытое пространство `history/v1/<UUID экземпляра>/<UUID потока>/`. Не открывайте этот префикс через публичный файловый шлюз и используйте отдельное хранилище для копии окружения. Резервируйте PostgreSQL и BlobStore вместе.
+Both modules use the private namespace `history/v1/<UUID instance>/<UUID stream>/`. Do not expose this prefix through a public file gateway, and use separate storage for an environment copy. Back up PostgreSQL and BlobStore together.
 
-## Сборка
+## Build
 
-Rust stable, редакция 2024, PostgreSQL, `protoc`. Разместите рядом `svod-kernel` 0.4 с `EventRouter`, `svod-plugin-host`, `svod-plugin-rbac`, `svod-plugin-protocol` и `svod-plugin-sdk` для gRPC v2.
+Rust stable, edition 2024, PostgreSQL, `protoc`. Place `svod-kernel` 0.4 alongside, with `EventRouter`, `svod-plugin-host`, `svod-plugin-rbac`, `svod-plugin-protocol`, and `svod-plugin-sdk` for gRPC v3.
 
 ```sh
 cargo test --locked
 ```
 
-Подключение в продукте из соседнего каталога:
+Integrating into the application from a sibling directory:
 
 ```toml
 svod-plugin-history = { version = "0.1", path = "../svod-plugin-history" }
